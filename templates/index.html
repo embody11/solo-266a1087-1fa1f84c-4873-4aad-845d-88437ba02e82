@@ -93,6 +93,15 @@
           <p class="hint">硬约束：4 个专家各至少驻留 1 份；每张卡最多驻留 2 份。规划器按门控负载枚举最优驻留与分片。</p>
         </div>
 
+        <div class="microbatch-block">
+          <div class="field-label">微批大小（同卡同专家本轮获派 token 合批做一次真实前向）</div>
+          <div class="segmented" id="microBatchSeg" role="group" aria-label="微批大小">
+            <button type="button" class="seg active" data-mb="1">微批 1（不合批）</button>
+            <button type="button" class="seg" data-mb="2">微批 2（两两合批）</button>
+          </div>
+          <p class="hint">各卡仍按原轮转顺序与 pair 限额取任务；仅把同一卡、同一专家本轮获派的 token 合批，派发前向次数随之下降，最终向量不变。</p>
+        </div>
+
         <button id="applyBtn" class="btn btn-primary btn-block btn-lg" type="button">应用配置并重建试跑</button>
         <p id="configSummary" class="config-summary">正在初始化…</p>
       </div>
@@ -105,6 +114,11 @@
       <div class="round-status">
         <div class="round-big">第 <span id="roundNo">0</span> 轮</div>
         <div id="runStatus" class="status-pill status-idle">尚未推进</div>
+      </div>
+      <div class="forward-call-box" id="forwardCallBox" title="每个微批真实发起一次专家前向；失败轮整体回滚，不计入此计数">
+        <div class="fcb-label">本次实际派发前向次数</div>
+        <div class="fcb-value"><span id="forwardCalls">0</span><small id="forwardCallsSub">次</small></div>
+        <div class="fcb-meta" id="forwardCallsMeta">微批 1 · 各卡 0 / 0 / 0</div>
       </div>
       <div class="progress-stack">
         <div class="progress-line">
@@ -127,8 +141,17 @@
       <button id="runBtn" class="btn btn-success" type="button">⏩ 运行至完成</button>
       <button id="resetBtn" class="btn btn-ghost" type="button">↺ 重置进度</button>
     </div>
+    <div class="fault-block">
+      <div class="fault-title">🧪 失败注入（演示微批报错回滚与改选暂停卡重试；开关持续生效，直到手动取消）</div>
+      <div class="fault-switches" id="faultSwitches">
+        <label class="fault-switch"><input type="checkbox" data-fault-card="0"> 模拟卡 0 的下一个微批前向报错</label>
+        <label class="fault-switch"><input type="checkbox" data-fault-card="1"> 模拟卡 1 的下一个微批前向报错</label>
+        <label class="fault-switch"><input type="checkbox" data-fault-card="2"> 模拟卡 2 的下一个微批前向报错</label>
+      </div>
+    </div>
+    <div id="faultBanner" class="fault-banner" hidden></div>
     <div id="pauseBanner" class="pause-banner" hidden></div>
-    <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。</p>
+    <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。若某微批报错，整轮回滚，轮次/贡献/派发计数停在最近一个完整轮，可改选暂停故障卡后再推进。</p>
   </section>
 
   <!-- ③ 概览三栏 -->
@@ -175,6 +198,7 @@
             <th>模拟卡 1</th>
             <th>模拟卡 2</th>
             <th>本轮 pair</th>
+            <th>本轮前向</th>
             <th>累计贡献</th>
             <th>新合成位置</th>
           </tr>
@@ -220,6 +244,8 @@
         <li>总份数 C∈{4,5,6} 满足：4 专家各 ≥1 份、每卡 ≤2 份、同卡不重复同一专家。规划器枚举全部合法方案，按路由负载与各卡 cap 做“任务水位填充”代理评分，选瓶颈轮数最小的方案（平局确定性排序）。</li>
         <li>某专家有多份副本时，其 pair 任务在建会话时均衡归属到具体卡；每轮每张卡最多处理 cap 个任务，卡内按驻留专家轮转公平取任务。</li>
         <li>暂停仅作用于指定卡的一个轮次；任务留在该卡队列，恢复后继续。任务 id 全局唯一，执行一次、入账一次。</li>
+        <li><b>微批合批</b>：微批大小取 1 或 2。各卡仍按原顺序与 cap 限额取任务，同一卡、同一专家本轮获派的 token 按微批大小合并，一次 NumPy 批量前向产出多个 token 的专家输出（每个微批 = 1 次派发前向）；结果归回原 token，两个贡献齐备即合成。合批不改轮次与每卡处理量，只减少实际发起的前向次数。</li>
+        <li><b>失败回滚</b>：打开某卡的故障注入后，该卡下一个微批前向会报错；整轮已规划的派发全部回滚，轮次、贡献与派发前向计数都停在最近一个完整轮（报错调用次数在错误提示中单独给出）。工程师可改选暂停该卡再推进，或取消故障后重试。</li>
       </ul>
       <h3>如何运行</h3>
       <ul>

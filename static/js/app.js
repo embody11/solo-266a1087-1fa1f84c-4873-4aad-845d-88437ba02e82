@@ -10,8 +10,11 @@ const CARD_COLORS = ["#4f46e5", "#0284c7", "#0d9488"];
 let meta = null;
 let state = null;
 let selectedCopies = 4;
+let selectedMicroBatch = 1;
+let faultCards = new Set();
 let busy = false;
 let notice = "";
+let faultNotice = "";
 let lastNewTokens = new Set();
 
 /* ---------------- API ---------------- */
@@ -23,7 +26,10 @@ async function api(path, options = {}) {
   let data = null;
   try { data = await res.json(); } catch (_) { /* 非 JSON */ }
   if (!res.ok) {
-    throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+    const err = new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
   }
   return data;
 }
@@ -108,11 +114,19 @@ async function applySession({ fromSample = null } = {}) {
   try {
     const data = await api("/api/sessions", {
       method: "POST",
-      body: JSON.stringify({ features, pair_caps: caps, total_copies: selectedCopies }),
+      body: JSON.stringify({
+        features,
+        pair_caps: caps,
+        total_copies: selectedCopies,
+        micro_batch_size: selectedMicroBatch,
+        fault_cards: Array.from(faultCards),
+      }),
     });
     state = data.state;
     notice = "";
+    faultNotice = "";
     lastNewTokens = new Set();
+    syncFaultSwitches();
     renderAll({ scrollRounds: false });
     if (fromSample) toast(`已载入${fromSample}并建立试跑（${state.b} 个 token）`);
   } catch (e) {
@@ -120,6 +134,17 @@ async function applySession({ fromSample = null } = {}) {
   } finally {
     setBusy(false);
   }
+}
+
+async function setFaults(cards) {
+  if (!state) return;
+  const data = await api(`/api/sessions/${state.session_id}/faults`, {
+    method: "POST",
+    body: JSON.stringify({ fault_cards: Array.from(cards) }),
+  });
+  state = data.state;
+  syncFaultSwitches();
+  renderAll({ scrollRounds: false });
 }
 
 async function doStep(pauseCard = null) {
@@ -136,16 +161,13 @@ async function doStep(pauseCard = null) {
     notice = pauseCard === null
       ? ""
       : `第 ${last.round} 轮已按要求暂停模拟卡 ${pauseCard}：该卡本轮处理 0 个 pair；卡 0/1/2 中其余卡照常派发。暂停仅持续一轮，下一次「推进一轮」即恢复。`;
+    faultNotice = "";
     renderAll({ scrollRounds: true });
     if (state.done) {
-      toast(`整批完成：共 ${state.round_no} 轮，输出已与单机前向核对`);
+      toast(`整批完成：共 ${state.round_no} 轮，实际发起 ${state.forward_calls} 次派发前向，输出已与单机前向核对`);
     }
   } catch (e) {
-    toast("推进失败：" + e.message, 5000);
-    if (e.message.includes("404") || e.message.includes("会话不存在")) {
-      state = null;
-      renderAll();
-    }
+    await handleStepError(e, "推进");
   } finally {
     setBusy(false);
   }
@@ -158,14 +180,41 @@ async function doRunAll() {
     const data = await api(`/api/sessions/${state.session_id}/run`, { method: "POST" });
     state = data.state;
     notice = "";
+    faultNotice = "";
     const last = state.rounds[state.rounds.length - 1];
     lastNewTokens = new Set(last.newly_completed_tokens || []);
     renderAll({ scrollRounds: true });
-    toast(`运行完成：${state.round_no} 轮，${state.integrity.executed} 项贡献各执行一次`);
+    toast(`运行完成：${state.round_no} 轮，${state.integrity.executed} 项贡献各执行一次，实际派发前向 ${state.forward_calls} 次`);
   } catch (e) {
-    toast("运行失败：" + e.message, 5000);
+    await handleStepError(e, "运行");
   } finally {
     setBusy(false);
+  }
+}
+
+/* 微批报错：后端已整轮回滚，响应体带回停在上一完整轮的状态与失败证据。 */
+async function handleStepError(e, actionLabel) {
+  const payload = e.payload || null;
+  if (payload && payload.state) {
+    state = payload.state;
+    const fault = payload.fault;
+    if (fault) {
+      faultNotice =
+        `⚠ 第 ${fault.round} 轮模拟卡 ${fault.card} 上专家 ${fault.expert} 的微批前向报错` +
+        `（合批 ${fault.batch_size} 个 token，任务 ${fault.task_ids.join(", ")}）。` +
+        `本次失败动作内实际发起 ${fault.attempted_forward_calls} 次前向（含报错调用），整轮已回滚：` +
+        `轮次、贡献与派发计数停在第 ${state.round_no} 轮（最近一个完整轮）。` +
+        `可改选「暂停卡 ${fault.card} 并推进」，或取消该卡故障开关后重试。`;
+      lastNewTokens = new Set();
+      renderAll({ scrollRounds: false });
+      toast(`${actionLabel}失败：微批报错已回滚，计数停在第 ${state.round_no} 完整轮`, 6000);
+      return;
+    }
+  }
+  toast(`${actionLabel}失败：` + e.message, 5000);
+  if (e.message.includes("404") || e.message.includes("会话不存在")) {
+    state = null;
+    renderAll();
   }
 }
 
@@ -176,7 +225,10 @@ async function doReset() {
     const data = await api(`/api/sessions/${state.session_id}/reset`, { method: "POST" });
     state = data.state;
     notice = "";
+    faultNotice = "";
+    faultCards = new Set(state.fault_cards || []);
     lastNewTokens = new Set();
+    syncFaultSwitches();
     renderAll({ scrollRounds: false });
     toast("已按当前配置重置进度");
   } catch (e) {
@@ -216,6 +268,7 @@ function fmt(v, n = 3) {
 
 function renderAll(opts = {}) {
   renderControl();
+  renderForwardCalls();
   renderRouting();
   renderPlacement();
   renderWhatif();
@@ -225,13 +278,58 @@ function renderAll(opts = {}) {
   renderIntegrity();
   renderConfigSummary();
   renderPauseBanner();
+  renderFaultBanner();
+}
+
+function renderForwardCalls() {
+  const el = $("#forwardCalls");
+  const sub = $("#forwardCallsSub");
+  const metaEl = $("#forwardCallsMeta");
+  if (!state) {
+    el.textContent = "0";
+    sub.textContent = "次";
+    metaEl.textContent = "微批 1 · 各卡 0 / 0 / 0";
+    return;
+  }
+  el.textContent = String(state.forward_calls);
+  const pairTotal = state.integrity.total_tasks;
+  sub.textContent = `次 / ${pairTotal} 个 pair`;
+  const perCard = state.card_forward_calls || [0, 0, 0];
+  metaEl.textContent = `微批 ${state.micro_batch_size} · 各卡 ${perCard.join(" / ")}`;
+}
+
+function renderFaultBanner() {
+  const el = $("#faultBanner");
+  // 优先展示本次会话内最近一次动作的失败提示；刷新后从引擎状态里的 last_fault 恢复。
+  let text = faultNotice;
+  if (!text && state && state.last_fault) {
+    const f = state.last_fault;
+    text = `⚠ 第 ${f.round} 轮模拟卡 ${f.card} 上专家 ${f.expert} 的微批前向报错` +
+      `（合批 ${f.batch_size} 个 token，任务 ${f.task_ids.join(", ")}）。` +
+      `该失败动作内实际发起 ${f.attempted_forward_calls} 次前向（含报错调用），整轮已回滚，` +
+      `轮次/贡献/派发计数停在第 ${state.round_no} 个完整轮；可改选暂停卡 ${f.card} 再推进，或取消故障后重试。`;
+  }
+  if (text) {
+    el.hidden = false;
+    el.textContent = text;
+  } else {
+    el.hidden = true;
+    el.textContent = "";
+  }
+}
+
+function syncFaultSwitches() {
+  $$("#faultSwitches input[data-fault-card]").forEach((input) => {
+    input.checked = faultCards.has(Number(input.dataset.faultCard));
+  });
 }
 
 function renderConfigSummary() {
   if (!state) { $("#configSummary").textContent = "正在初始化…"; return; }
   $("#configSummary").innerHTML =
     `B=${state.b} token × 维度 ${state.dim}｜top-2 贡献任务 <b>${2 * state.b}</b> 项｜` +
-    `卡上限 [${state.pair_caps.join(", ")}]｜总份数 ${state.total_copies}`;
+    `卡上限 [${state.pair_caps.join(", ")}]｜总份数 ${state.total_copies}｜` +
+    `微批 ${state.micro_batch_size}｜实际派发前向 <b>${state.forward_calls}</b> 次`;
 }
 
 function renderPauseBanner() {
@@ -377,7 +475,18 @@ function cardCellHtml(report, c) {
   return `<td>
     <div><span class="cell-count">${cr.processed}</span><span class="cell-cap"> / ${cr.cap}</span></div>
     <div class="expert-split">${splits || `<span class="muted" style="font-size:11px">无任务</span>`}</div>
+    <div class="cell-cap">前向 ${cr.forward_calls} 次 · 微批 ${cr.micro_batches.length} 个</div>
   </td>`;
+}
+
+function microBatchChipsHtml(cr) {
+  if (!cr.micro_batches || !cr.micro_batches.length) return "";
+  return cr.micro_batches.map((mb) =>
+    `<span class="mb-chip" style="border-color:${EXPERT_COLORS[mb.expert]}33">
+      <span class="te" style="color:${EXPERT_COLORS[mb.expert]}">E${mb.expert}</span>
+      合批 ${mb.batch_size} token · 1 次前向
+      <small>任务 ${mb.task_ids.join(",")}</small>
+    </span>`).join("");
 }
 
 function renderRounds(scrollToBottom = false) {
@@ -403,8 +512,10 @@ function renderRounds(scrollToBottom = false) {
           T${t.task_id} <b>#${t.token}</b>→<span class="te" style="color:${EXPERT_COLORS[t.expert]}">E${t.expert}</span>
           w=${fmt(t.weight, 3)} ‖y‖=${fmt(t.out_norm, 2)}
         </span>`).join("");
+      const mbChips = microBatchChipsHtml(cr);
       return `<div class="task-group">
-        <h4>模拟卡 ${cr.card}${cr.paused ? "（本轮暂停）" : ` · 处理 ${cr.processed}/${cr.cap}`}</h4>
+        <h4>模拟卡 ${cr.card}${cr.paused ? "（本轮暂停）" : ` · 处理 ${cr.processed}/${cr.cap} · 前向 ${cr.forward_calls} 次`}</h4>
+        ${mbChips ? `<div class="mb-line">${mbChips}</div>` : ""}
         ${chips || `<span class="muted" style="font-size:12px">${cr.paused ? "该卡本轮未执行任务，任务保留在队列" : "本轮无派发任务"}</span>`}
       </div>`;
     }).join("");
@@ -416,10 +527,11 @@ function renderRounds(scrollToBottom = false) {
         ${cardCellHtml(r, 1)}
         ${cardCellHtml(r, 2)}
         <td><span class="cell-count">${r.processed}</span></td>
+        <td><span class="cell-count fwd-num">${r.forward_calls_round}</span><span class="cell-cap"> 次前向</span></td>
         <td><span class="cell-count">${r.cumulative_done}</span><span class="cell-cap">/${r.total_tasks}</span></td>
         <td><div class="new-tokens">${newTokens}</div></td>
       </tr>
-      <tr class="detail-row" id="detail-${r.round}" hidden><td colspan="8">
+      <tr class="detail-row" id="detail-${r.round}" hidden><td colspan="9">
         <div class="task-groups">${detail}</div>
       </td></tr>`;
   }).join("");
@@ -509,11 +621,16 @@ function renderIntegrity() {
     <span class="integrity-pill">已执行 ${ig.executed}</span>
     <span class="integrity-pill ${ig.no_duplicate ? "ok" : ""}">唯一任务 id ${ig.unique_executed}</span>
     <span class="integrity-pill ${ig.all_once ? "ok" : ""}">${ig.all_once ? "✓ 每项贡献恰好一次" : "尚未完成/存在重复"}</span>
-    <span class="integrity-pill">各卡累计处理 ${state.card_totals.join(" / ")}</span>`;
+    <span class="integrity-pill ok">实际派发前向 ${state.forward_calls} 次（微批 ${state.micro_batch_size}）</span>
+    <span class="integrity-pill">各卡累计处理 ${state.card_totals.join(" / ")}｜各卡前向 ${(state.card_forward_calls || [0,0,0]).join(" / ")}</span>`;
 }
 
 function syncCopiesSeg() {
   $$("#copiesSeg .seg").forEach((b) => b.classList.toggle("active", Number(b.dataset.copies) === selectedCopies));
+}
+
+function syncMicroBatchSeg() {
+  $$("#microBatchSeg .seg").forEach((b) => b.classList.toggle("active", Number(b.dataset.mb) === selectedMicroBatch));
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -532,6 +649,28 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       selectedCopies = Number(btn.dataset.copies);
       syncCopiesSeg();
+    });
+  });
+
+  $$("#microBatchSeg .seg").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedMicroBatch = Number(btn.dataset.mb);
+      syncMicroBatchSeg();
+    });
+  });
+
+  $$("#faultSwitches input[data-fault-card]").forEach((input) => {
+    input.addEventListener("change", async () => {
+      const card = Number(input.dataset.faultCard);
+      if (input.checked) faultCards.add(card); else faultCards.delete(card);
+      if (!state) { syncFaultSwitches(); return; }
+      try {
+        await setFaults(Array.from(faultCards));
+        toast(input.checked ? `已开启模拟卡 ${card} 故障注入：下一个微批前向将报错` : `已取消模拟卡 ${card} 故障注入`);
+      } catch (e) {
+        input.checked = !input.checked;
+        toast("故障开关更新失败：" + e.message, 5000);
+      }
     });
   });
 
@@ -582,7 +721,10 @@ function bindEvents() {
     meta = await api("/api/meta");
     setCapInputs(meta.default_pair_caps);
     selectedCopies = meta.default_total_copies;
+    selectedMicroBatch = meta.default_micro_batch_size || 1;
     syncCopiesSeg();
+    syncMicroBatchSeg();
+    syncFaultSwitches();
     const skewed = meta.samples.find((s) => s.id === "skewed") || meta.samples[0];
     $("#featuresText").value = featuresToCsv(skewed.features);
     bindEvents();

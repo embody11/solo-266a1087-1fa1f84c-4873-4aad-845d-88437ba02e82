@@ -132,6 +132,7 @@ code { font-family: var(--mono); font-size: .92em; background: #f1f4fa; padding:
   font-family: var(--mono); font-size: 13px; text-align: center; background: #fff;
 }
 .copies-block { border-top: 1px dashed var(--border); padding-top: 12px; }
+.microbatch-block { border-top: 1px dashed var(--border); padding-top: 12px; }
 .segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: #eef1f7; padding: 4px; border-radius: 12px; }
 .seg {
   border: none; background: transparent; padding: 9px 6px; border-radius: 9px;
@@ -167,6 +168,47 @@ code { font-family: var(--mono); font-size: .92em; background: #f1f4fa; padding:
   background: var(--amber-soft); border: 1px solid #f3c98b; color: #7c4a03; font-size: 13.5px; font-weight: 600;
 }
 .control-hint { margin-top: 12px; }
+
+/* 派发前向次数 */
+.forward-call-box {
+  min-width: 190px; padding: 10px 16px; border-radius: 12px;
+  background: linear-gradient(135deg, #eef2ff, #e0f2fe);
+  border: 1px solid #c7d2fe; display: flex; flex-direction: column; gap: 2px;
+}
+.fcb-label { font-size: 11.5px; font-weight: 700; color: var(--indigo); letter-spacing: .3px; }
+.fcb-value { display: flex; align-items: baseline; gap: 6px; }
+.fcb-value span { font-family: var(--mono); font-size: 30px; font-weight: 800; color: var(--indigo); line-height: 1.1; }
+.fcb-value small { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.fcb-meta { font-family: var(--mono); font-size: 11px; color: var(--text-soft); }
+
+/* 故障注入 */
+.fault-block {
+  margin-top: 14px; padding: 11px 14px; border-radius: 11px;
+  background: #fffaf2; border: 1px solid #f3d9b6;
+}
+.fault-title { font-size: 12.5px; font-weight: 700; color: #92400e; margin-bottom: 8px; }
+.fault-switches { display: flex; gap: 16px; flex-wrap: wrap; }
+.fault-switch {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px;
+  font-weight: 600; color: var(--text-soft); cursor: pointer; background: #fff;
+  border: 1px solid var(--border); border-radius: 9px; padding: 6px 11px;
+}
+.fault-switch input { accent-color: var(--red); width: 15px; height: 15px; cursor: pointer; }
+.fault-switch:has(input:checked) { border-color: #f3b6b6; background: var(--red-soft); color: #991b1b; }
+.fault-banner {
+  margin-top: 12px; padding: 12px 15px; border-radius: 10px;
+  background: var(--red-soft); border: 1px solid #f3b6b6; color: #991b1b;
+  font-size: 13.5px; font-weight: 600; line-height: 1.6;
+}
+.fwd-num { color: var(--indigo); }
+.mb-line { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.mb-chip {
+  display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono);
+  font-size: 10.5px; font-weight: 700; color: var(--text-soft);
+  background: #fff; border: 1px solid var(--border); border-left-width: 3px;
+  border-radius: 7px; padding: 3px 8px;
+}
+.mb-chip small { color: var(--muted); font-weight: 500; }
 
 /* ---------- ③ 概览 ---------- */
 .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: stretch; }

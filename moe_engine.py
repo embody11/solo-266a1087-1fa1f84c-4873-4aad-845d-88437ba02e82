@@ -46,6 +46,11 @@ GATE_TEMPERATURE = 1.6   # top-2 门控权重 softmax 温度（只影响权重�
 EXPERT_SEED_BASE = 20260101
 SAMPLE_SEED = 20261205
 
+# 微批大小（micro-batch size）：同卡同专家本轮获派的 token 最多按此数量合批，
+# 一个微批只发起一次专家前向调用。当前演示支持 1（不合批）与 2（两两合批）两档。
+MICRO_BATCH_SIZES = (1, 2)
+DEFAULT_MICRO_BATCH = 1
+
 
 # ----------------------------------------------------------------------------
 # 固定门控与固定专家网络权重
@@ -249,6 +254,16 @@ def validate_copies(total: Any) -> int:
     return int(total)
 
 
+def validate_micro_batch(size: Any) -> int:
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        raise ConfigError("微批大小必须是整数")
+    if float(size) != int(size) or int(size) not in MICRO_BATCH_SIZES:
+        raise ConfigError(
+            f"微批大小只能是 {MICRO_BATCH_SIZES[0]} 或 {MICRO_BATCH_SIZES[-1]}"
+        )
+    return int(size)
+
+
 # ----------------------------------------------------------------------------
 # 副本分片与放置规划
 # ----------------------------------------------------------------------------
@@ -372,6 +387,50 @@ class EngineFinished(RuntimeError):
     """所有贡献已经派发完成后又调用 step。"""
 
 
+class MicroBatchFault(RuntimeError):
+    """某个微批前向被注入故障（演示失败回滚与改选暂停卡重试）。
+
+    属性全部可直接 JSON 序列化，Flask 层捕获后原样回传页面；
+    ``attempted_forward_calls`` 是这次失败的 step 内（含报错调用本身）
+    实际发起过的前向次数，页面用于把报错调用也计入“本次实际发起”。
+    """
+
+    def __init__(
+        self,
+        round_no: int,
+        card: int,
+        expert: int,
+        task_ids: list[int],
+        batch_size: int,
+        attempted_forward_calls: int,
+    ) -> None:
+        self.round_no = round_no
+        self.card = card
+        self.expert = expert
+        self.task_ids = list(task_ids)
+        self.batch_size = int(batch_size)
+        self.attempted_forward_calls = int(attempted_forward_calls)
+        msg = (
+            f"第 {round_no} 轮模拟卡 {card} 上专家 {expert} 的微批前向报错"
+            f"（{batch_size} 个 token 合批，任务 {self.task_ids}）；"
+            "本轮全部派发已回滚，轮次/贡献/派发计数停在上一完整轮，"
+            "可改选暂停该卡后再推进。"
+        )
+        super().__init__(msg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "micro_batch_fault",
+            "round": self.round_no,
+            "card": self.card,
+            "expert": self.expert,
+            "task_ids": self.task_ids,
+            "batch_size": self.batch_size,
+            "attempted_forward_calls": self.attempted_forward_calls,
+            "message": str(self),
+        }
+
+
 class MoEEngine:
     """分轮派发的 MoE 试跑引擎（有状态，一个会话一个实例）。"""
 
@@ -380,6 +439,8 @@ class MoEEngine:
         features: Any,
         pair_caps: list[int],
         total_copies: int,
+        micro_batch_size: int = DEFAULT_MICRO_BATCH,
+        fault_cards: Any = None,
         gate: tuple[np.ndarray, np.ndarray] | None = None,
         expert_params: list[tuple[np.ndarray, ...]] | None = None,
     ) -> None:
@@ -387,6 +448,8 @@ class MoEEngine:
         self.b = int(self.x.shape[0])
         self.caps = validate_caps(pair_caps)
         self.total_copies = validate_copies(total_copies)
+        self.micro_batch_size = validate_micro_batch(micro_batch_size)
+        self.fault_cards = self._validate_fault_cards(fault_cards)
 
         self.gate_w, self.gate_b = gate if gate is not None else make_gate()
         self.expert_params = expert_params if expert_params is not None else make_expert_params()
@@ -442,6 +505,32 @@ class MoEEngine:
         self._rr_pointer = [0, 0, 0]
         self._ref_y: np.ndarray | None = None
         self.final_diff: float | None = None
+        # 真实发起的专家前向调用计数（每个微批一次；只统计完整入账的轮次，
+        # 失败轮整体回滚，不留在持久计数里）。
+        self.forward_calls = 0
+        self.card_forward_calls = [0, 0, 0]
+        # 最近一次被回滚的失败信息（供页面提示/API 读取；再成功推进一轮后清空）。
+        self.last_fault: dict[str, Any] | None = None
+
+    @staticmethod
+    def _validate_fault_cards(fault_cards: Any) -> set[int]:
+        if fault_cards is None:
+            return set()
+        if isinstance(fault_cards, (int, float)) and not isinstance(fault_cards, bool):
+            fault_cards = [fault_cards]
+        if not isinstance(fault_cards, (list, tuple, set)):
+            raise ConfigError("故障卡列表必须是 0/1/2 组成的数组")
+        out: set[int] = set()
+        for v in fault_cards:
+            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < N_CARDS:
+                raise ConfigError("故障卡编号必须是 0、1 或 2")
+            out.add(int(v))
+        return out
+
+    def set_fault_cards(self, fault_cards: Any) -> set[int]:
+        """更新注入故障的卡集合（页面故障开关），返回规范化后的集合。"""
+        self.fault_cards = self._validate_fault_cards(fault_cards)
+        return set(self.fault_cards)
 
     # -- 状态 ----------------------------------------------------------------
     @property
@@ -470,115 +559,217 @@ class MoEEngine:
         return {c: out[c] for c in range(N_CARDS)}
 
     # -- 调度 ----------------------------------------------------------------
-    def _pick_task(self, card: int) -> tuple[int | None, int | None]:
-        """卡内轮转挑选一个待办任务：从轮转指针起找第一个队列非空的驻留专家。"""
-        experts = self.card_experts[card]
-        n = len(experts)
-        start = self._rr_pointer[card] % n
-        for step_i in range(n):
-            idx = (start + step_i) % n
-            e = experts[idx]
-            q = self.card_queues[(card, e)]
-            if q:
-                return q[0], idx
-        return None, None
+    def _plan_round(
+        self, paused_card: int | None, rno: int
+    ) -> tuple[list[dict[str, Any]], list[int]]:
+        """按原有“卡内驻留专家轮转 + 每轮 cap”顺序预取本轮任务（只读，不改状态）。
 
-    def step(self, paused_card: int | None = None) -> dict[str, Any]:
-        """推进恰好一轮。``paused_card`` 为 0/1/2 时该卡本轮不执行任何任务。"""
-        if self.done:
-            raise EngineFinished("全部 token-专家贡献均已完成，无需再推进")
-        if paused_card is not None and (
-            not isinstance(paused_card, int) or isinstance(paused_card, bool)
-            or not 0 <= paused_card < N_CARDS
-        ):
-            raise ConfigError("暂停卡编号必须是 0、1 或 2")
+        取任务的顺序与逐任务派发完全一致，因此暂停语义、cap 限额与轮转公平性不变；
+        预取结果随后按 (卡, 专家) 切成微批。暂停的卡本轮不进入计划、不取任何任务。
+        返回 ``(plan, shadow_rr)``，后者是若本轮成功提交后各卡轮转指针应处的位置。
+        """
+        plan: list[dict[str, Any]] = []
+        # 用局部影子指针与影子队列模拟轮转推进和弹出，真实队列/指针在提交阶段才更新。
+        shadow_rr = list(self._rr_pointer)
+        shadow_queues = {key: deque(q) for key, q in self.card_queues.items()}
+        for c in range(N_CARDS):
+            if paused_card == c:
+                continue
+            experts_on_card = self.card_experts[c]
+            n_exp = len(experts_on_card)
+            if n_exp == 0:
+                # 该卡未驻留任何专家（合法放置的极端情形），永远没有可派任务。
+                continue
+            picked: list[tuple[int, int]] = []  # (task_id, expert)
+            for _slot in range(self.caps[c]):
+                start = shadow_rr[c] % n_exp
+                chosen: tuple[int, int | None] | None = None
+                for step_i in range(n_exp):
+                    idx = (start + step_i) % n_exp
+                    e = experts_on_card[idx]
+                    q = shadow_queues[(c, e)]
+                    if q:
+                        chosen = (q[0], idx)
+                        break
+                if chosen is None:
+                    break
+                tid, idx = chosen
+                e = experts_on_card[idx]
+                picked.append((tid, e))
+                shadow_queues[(c, e)].popleft()  # 影子弹出，下一拍取后续任务
+                shadow_rr[c] = (idx + 1) % n_exp
+            # 保持取任务顺序，按专家切成微批（相邻同专家任务归同一批）。
+            # 注意：picked 保留卡内轮转的原始取任务顺序，微批分组只决定前向调用方式，
+            # 不改变队列弹出与轮转指针语义（提交阶段按 picked 顺序弹队列）。
+            groups: dict[int, list[int]] = {}
+            group_order: list[int] = []
+            for tid, e in picked:
+                if e not in groups:
+                    groups[e] = []
+                    group_order.append(e)
+                groups[e].append(tid)
+            plan.append({
+                "card": c,
+                "picked": picked,  # [(task_id, expert), ...] 原始轮转顺序
+                "batches": [
+                    {
+                        "card": c,
+                        "expert": e,
+                        "task_ids": groups[e][begin:begin + self.micro_batch_size],
+                        "batch_size": len(
+                            groups[e][begin:begin + self.micro_batch_size]
+                        ),
+                        "round": rno,
+                    }
+                    for e in group_order
+                    for begin in range(0, len(groups[e]), self.micro_batch_size)
+                ],
+            })
+        return plan, shadow_rr
 
-        self.round_no += 1
-        rno = self.round_no
-        card_reports: list[dict[str, Any]] = []
+    def _execute_batches(
+        self, plan: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """按计划顺序执行真实前向：同卡同专家的微批一次 NumPy 批量前向。
+
+        返回 ``(batches, task_results)``：
+          * ``batches``：每个微批的执行证据（含实际前向次数口径，每批恰为 1 次）；
+          * ``task_results``：任务 id -> (输出向量, 范数)，提交阶段归回原 token。
+        任一微批故障即抛 :class:`MicroBatchFault`；此时尚未提交任何状态，
+        异常里的 ``attempted_forward_calls`` 含本次报错调用本身。
+        """
+        batches: list[dict[str, Any]] = []
+        task_results: list[dict[str, Any]] = []
+        attempted = 0
+        for entry in plan:
+            for batch in entry["batches"]:
+                c = batch["card"]
+                e = batch["expert"]
+                tids = batch["task_ids"]
+                attempted += 1  # 即将真实发起一次前向（报错调用也计数）
+                if c in self.fault_cards:
+                    raise MicroBatchFault(
+                        round_no=batch["round"], card=c, expert=e, task_ids=tids,
+                        batch_size=len(tids), attempted_forward_calls=attempted,
+                    )
+                xb = np.stack([self.x[self.tasks[tid].token] for tid in tids], axis=0)
+                out = expert_forward(self.expert_params[e], xb)  # (k, D_MODEL) 一次真实前向
+                for row, tid in enumerate(tids):
+                    vec = out[row]
+                    task_results.append({
+                        "task_id": tid, "vec": vec, "norm": float(np.linalg.norm(vec)),
+                    })
+                batches.append({
+                    "card": c, "expert": e, "task_ids": list(tids),
+                    "batch_size": len(tids), "forward_calls": 1,
+                })
+        return batches, task_results
+
+    def _commit_round(
+        self,
+        plan: list[dict[str, Any]],
+        batches: list[dict[str, Any]],
+        task_results: list[dict[str, Any]],
+        paused_card: int | None,
+        rno: int,
+        shadow_rr: list[int],
+    ) -> dict[str, Any]:
+        """全部微批成功后统一入账：弹队列、记贡献、收齐即合成（与原实现同一口径）。"""
+        # 1) 按卡内轮转的原始取任务顺序弹队列（微批分组不改变队列/指针语义）。
+        for entry in plan:
+            c = entry["card"]
+            for tid, e in entry["picked"]:
+                q = self.card_queues[(c, e)]
+                assert q[0] == tid
+                q.popleft()
+        # 轮转指针直接采用规划阶段的影子推进结果（与逐任务派发落点完全一致）。
+        self._rr_pointer = shadow_rr
+
+        # 2) 贡献入账（任务 id 升序，与原逐任务实现的入账顺序一致）。
+        vec_by_tid = {r["task_id"]: (r["vec"], r["norm"]) for r in task_results}
         newly_done: list[int] = []
+        per_card_tasks: dict[int, list[dict[str, Any]]] = {c: [] for c in range(N_CARDS)}
+        per_card_batches: dict[int, list[dict[str, Any]]] = {c: [] for c in range(N_CARDS)}
+        per_card_calls = [0, 0, 0]
+        for b in batches:
+            per_card_batches[b["card"]].append(b)
+            per_card_calls[b["card"]] += 1
 
+        for tid in sorted(vec_by_tid):
+            vec, norm = vec_by_tid[tid]
+            task = self.tasks[tid]
+            c = task.home_card
+            task.done = True
+            task.card = c
+            task.round = rno
+            task.out_norm = norm
+            self.executed_ids.append(tid)
+            self.card_totals[c] += 1
+            self.contrib[task.token][task.rank] = {
+                "expert": task.expert,
+                "weight": task.weight,
+                "card": c,
+                "round": rno,
+                "out_norm": norm,
+                "vec": vec,  # 真实专家输出；仅引擎内合成用，不直接序列化
+            }
+            per_card_tasks[c].append({
+                "task_id": tid,
+                "token": task.token,
+                "expert": task.expert,
+                "rank": task.rank,
+                "weight": round(task.weight, 6),
+                "card": c,
+                "round": rno,
+                "out_norm": round(norm, 6),
+            })
+            # 该 token 的两个贡献收齐 -> 立即按门控权重合成（累加顺序与单机参考一致）。
+            slots = self.contrib[task.token]
+            if slots[0] is not None and slots[1] is not None and not self.token_done[task.token]:
+                y_i = np.zeros(D_MODEL, dtype=np.float64)
+                for rank in range(2):
+                    slot = slots[rank]
+                    assert slot is not None
+                    # 直接复用已算出的贡献向量：每个任务只执行一次专家网络。
+                    y_i += slot["weight"] * slot["vec"]
+                self.y[task.token] = y_i
+                self.token_done[task.token] = True
+                newly_done.append(task.token)
+
+        # 3) 派发前向计数（每个微批一次真实调用）。
+        total_calls = len(batches)
+        self.forward_calls += total_calls
+        for c in range(N_CARDS):
+            self.card_forward_calls[c] += per_card_calls[c]
+
+        # 4) 组装与旧版同构的轮次报告（另附微批/前向计数证据）。
+        card_reports: list[dict[str, Any]] = []
+        remaining = self.queue_lengths()
         for c in range(N_CARDS):
             experts_on_card = self.card_experts[c]
             if paused_card == c:
                 card_reports.append({
                     "card": c, "cap": self.caps[c], "processed": 0,
-                    "paused": True,
-                    "remaining": self.queue_lengths()[c],
+                    "paused": True, "remaining": remaining[c],
                     "per_expert": {str(e): 0 for e in experts_on_card},
-                    "tasks": [],
+                    "tasks": [], "micro_batches": [], "forward_calls": 0,
                 })
                 continue
-
-            cap = self.caps[c]
-            processed = 0
             per_expert = {str(e): 0 for e in experts_on_card}
-            task_records: list[dict[str, Any]] = []
-
-            for _slot in range(cap):
-                tid, idx = self._pick_task(c)
-                if tid is None or idx is None:
-                    break
-                e = experts_on_card[idx]
-                q = self.card_queues[(c, e)]
-                assert q[0] == tid
-                q.popleft()
-                self._rr_pointer[c] = (idx + 1) % len(experts_on_card)
-
-                task = self.tasks[tid]
-                assert task.home_card == c
-                vec = expert_forward(self.expert_params[task.expert], self.x[task.token])
-                norm = float(np.linalg.norm(vec))
-
-                task.done = True
-                task.card = c
-                task.round = rno
-                task.out_norm = norm
-                self.executed_ids.append(tid)
-                self.card_totals[c] += 1
-                processed += 1
-                per_expert[str(task.expert)] += 1
-
-                self.contrib[task.token][task.rank] = {
-                    "expert": task.expert,
-                    "weight": task.weight,
-                    "card": c,
-                    "round": rno,
-                    "out_norm": norm,
-                    "vec": vec,  # 真实专家输出；仅引擎内合成用，不直接序列化
-                }
-                task_records.append({
-                    "task_id": tid,
-                    "token": task.token,
-                    "expert": task.expert,
-                    "rank": task.rank,
-                    "weight": round(task.weight, 6),
-                    "card": c,
-                    "round": rno,
-                    "out_norm": round(norm, 6),
-                })
-
-                # 该 token 的两个贡献收齐 -> 立即按门控权重合成（累加顺序与单机参考一致）。
-                slots = self.contrib[task.token]
-                if slots[0] is not None and slots[1] is not None and not self.token_done[task.token]:
-                    y_i = np.zeros(D_MODEL, dtype=np.float64)
-                    for rank in range(2):
-                        slot = slots[rank]
-                        assert slot is not None
-                        # 直接复用已算出的贡献向量：每个任务只执行一次专家网络。
-                        y_i += slot["weight"] * slot["vec"]
-                    self.y[task.token] = y_i
-                    self.token_done[task.token] = True
-                    newly_done.append(task.token)
-
+            for rec in per_card_tasks[c]:
+                per_expert[str(rec["expert"])] += 1
             card_reports.append({
-                "card": c, "cap": cap, "processed": processed,
-                "paused": False, "remaining": self.queue_lengths()[c],
-                "per_expert": per_expert, "tasks": task_records,
+                "card": c, "cap": self.caps[c], "processed": len(per_card_tasks[c]),
+                "paused": False, "remaining": remaining[c],
+                "per_expert": per_expert,
+                "tasks": per_card_tasks[c],
+                "micro_batches": per_card_batches[c],
+                "forward_calls": per_card_calls[c],
             })
 
         if self.done:
             self.final_diff = self.max_abs_diff()
+        self.last_fault = None
 
         report = {
             "round": rno,
@@ -590,9 +781,41 @@ class MoEEngine:
             "newly_completed_tokens": newly_done,
             "completed_tokens": sum(self.token_done),
             "done": self.done,
+            "micro_batch_size": self.micro_batch_size,
+            "forward_calls_round": total_calls,
+            "forward_calls_total": self.forward_calls,
         }
         self.rounds.append(report)
         return report
+
+    def step(self, paused_card: int | None = None) -> dict[str, Any]:
+        """推进恰好一轮。``paused_card`` 为 0/1/2 时该卡本轮不执行任何任务。
+
+        微批语义：本轮各卡仍按原轮转顺序与 cap 限额取任务，同卡同专家获派的
+        token 按 ``micro_batch_size`` 合批，每批只发起一次真实前向；结果归回
+        原 token，两个贡献齐备即合成。任一微批报错则整轮回滚——队列、贡献、
+        轮次与派发计数都停在最近一个完整轮（错误信息见 :class:`MicroBatchFault`）。
+        """
+        if self.done:
+            raise EngineFinished("全部 token-专家贡献均已完成，无需再推进")
+        if paused_card is not None and (
+            not isinstance(paused_card, int) or isinstance(paused_card, bool)
+            or not 0 <= paused_card < N_CARDS
+        ):
+            raise ConfigError("暂停卡编号必须是 0、1 或 2")
+
+        rno = self.round_no + 1
+        plan, shadow_rr = self._plan_round(paused_card, rno)
+        try:
+            batches, task_results = self._execute_batches(plan)
+        except MicroBatchFault as exc:
+            # 整轮回滚：规划与执行阶段未修改任何持久状态，仅记录失败证据。
+            self.last_fault = exc.to_dict()
+            raise
+        self.round_no = rno
+        return self._commit_round(
+            plan, batches, task_results, paused_card, rno, shadow_rr
+        )
 
     def run_all(self) -> MoEEngine:
         """不暂停，连续推进到整批完成。"""
@@ -631,6 +854,9 @@ class MoEEngine:
             "features": [[round(float(v), 6) for v in row] for row in self.x],
             "pair_caps": self.caps,
             "total_copies": self.total_copies,
+            "micro_batch_size": self.micro_batch_size,
+            "micro_batch_sizes": list(MICRO_BATCH_SIZES),
+            "fault_cards": sorted(self.fault_cards),
             "n_experts": N_EXPERTS,
             "n_cards": N_CARDS,
             "gate_temperature": GATE_TEMPERATURE,
@@ -660,6 +886,10 @@ class MoEEngine:
             "tokens": tokens,
             "card_totals": self.card_totals,
             "queue_lengths": self.queue_lengths(),
+            # 本会话实际发起的专家派发前向次数（每个微批一次；失败轮回滚不计入）。
+            "forward_calls": self.forward_calls,
+            "card_forward_calls": list(self.card_forward_calls),
+            "last_fault": self.last_fault,
             "integrity": {
                 "total_tasks": self.total_tasks,
                 "executed": executed,
@@ -667,6 +897,8 @@ class MoEEngine:
                 "no_duplicate": executed == unique,
                 "complete": self.done,
                 "all_once": self.done and executed == unique == self.total_tasks,
+                "forward_calls": self.forward_calls,
+                "card_forward_calls": list(self.card_forward_calls),
             },
             "final_diff": self.final_diff,
             "whatif": whatif,

@@ -118,6 +118,130 @@ class TestEquivalenceAndIntegrity(unittest.TestCase):
         self.assertTrue(np.isfinite(eng.y).all())
 
 
+class TestMicroBatch(unittest.TestCase):
+    """微批合批：前向次数下降、派发矩阵不变、数值一致、暂停与失败回滚。"""
+
+    def test_micro_batch_2_halves_forward_calls_skewed(self):
+        e1 = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=1).run_all()
+        e2 = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=2).run_all()
+        # 48 个 pair 全部能两两合批 -> 前向次数恰好减半
+        self.assertEqual(e1.forward_calls, 48)
+        self.assertEqual(e2.forward_calls, 24)
+        self.assertLess(e2.forward_calls, e1.forward_calls)
+        # 轮次与每卡处理分工不变
+        self.assertEqual(e1.round_no, e2.round_no)
+        self.assertEqual(e1.card_totals, e2.card_totals)
+
+    def test_dispatch_matrix_identical_both_sizes(self):
+        for caps in ([4, 4, 4], [3, 5, 2], [1, 1, 1], [8, 6, 6]):
+            for total in (4, 5, 6):
+                e1 = M.MoEEngine(SKEWED, caps, total, micro_batch_size=1).run_all()
+                e2 = M.MoEEngine(SKEWED, caps, total, micro_batch_size=2).run_all()
+                m1 = [[c["processed"] for c in r["cards"]] for r in e1.rounds]
+                m2 = [[c["processed"] for c in r["cards"]] for r in e2.rounds]
+                self.assertEqual(m1, m2)
+                # 每轮每卡前向次数 = 微批数，且不超过处理的 pair 数
+                for r in e2.rounds:
+                    for cr in r["cards"]:
+                        self.assertEqual(cr["forward_calls"], len(cr["micro_batches"]))
+                        self.assertLessEqual(cr["forward_calls"], cr["processed"])
+                        self.assertEqual(
+                            sum(b["batch_size"] for b in cr["micro_batches"]),
+                            cr["processed"],
+                        )
+                        for b in cr["micro_batches"]:
+                            self.assertLessEqual(b["batch_size"], 2)
+
+    def test_micro_batch_matches_reference_all_samples(self):
+        for sid, x in (("skewed", SKEWED), ("balanced", BALANCED), ("mini", MINI)):
+            for mb in (1, 2):
+                with self.subTest(sample=sid, mb=mb):
+                    eng = M.MoEEngine(x, [4, 4, 4], 4, micro_batch_size=mb).run_all()
+                    self.assertLess(eng.max_abs_diff(), 1e-9)
+                    # 与“独立的逐项单机前向”逐向量比对
+                    ref_y, _, _, _ = M.reference_forward(
+                        eng.x, eng.gate_w, eng.gate_b, eng.expert_params
+                    )
+                    per_vec = np.max(np.abs(eng.y - ref_y), axis=1)
+                    self.assertTrue(np.all(per_vec < 1e-9))
+
+    def test_batched_forward_matches_row_by_row_within_tolerance(self):
+        """合批前向 (k,D)@W 与逐行前向的结果在浮点容差内一致（求和顺序末位差）。"""
+        params = M.make_expert_params()
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(5, M.D_MODEL))
+        for e in range(M.N_EXPERTS):
+            batched = M.expert_forward(params[e], x)
+            for i in range(5):
+                single = M.expert_forward(params[e], x[i])
+                self.assertLess(float(np.max(np.abs(batched[i] - single))), 1e-12)
+
+    def test_paused_card_takes_no_batch_with_micro_batch(self):
+        eng = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=2)
+        r = eng.step(paused_card=0)
+        self.assertEqual(r["cards"][0]["forward_calls"], 0)
+        self.assertEqual(r["cards"][0]["micro_batches"], [])
+        self.assertEqual(r["cards"][0]["processed"], 0)
+        self.assertGreater(r["cards"][1]["forward_calls"], 0)
+        # 暂停卡队列原样保留
+        self.assertEqual(eng.queue_lengths()[0], eng.load[0])
+        eng.run_all()
+        self.assertTrue(eng.done)
+        self.assertLess(eng.max_abs_diff(), 1e-9)
+
+    def test_fault_rolls_back_whole_round_and_counters_stop(self):
+        eng = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=2, fault_cards=[0])
+        with self.assertRaises(M.MicroBatchFault) as ctx:
+            eng.step()
+        fault = ctx.exception
+        self.assertEqual(fault.card, 0)
+        self.assertEqual(fault.batch_size, 2)
+        self.assertGreaterEqual(fault.attempted_forward_calls, 1)
+        # 轮次/贡献/派发计数全部停在第 0 个完整轮
+        self.assertEqual(eng.round_no, 0)
+        self.assertEqual(len(eng.executed_ids), 0)
+        self.assertEqual(eng.forward_calls, 0)
+        self.assertEqual(eng.card_forward_calls, [0, 0, 0])
+        self.assertFalse(any(t.done for t in eng.tasks))
+        self.assertEqual(sum(eng.queue_lengths().values()), eng.total_tasks)
+        self.assertIsNotNone(eng.last_fault)
+
+    def test_fault_retry_by_pausing_then_clear_and_finish(self):
+        eng = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=2, fault_cards=[0])
+        with self.assertRaises(M.MicroBatchFault):
+            eng.step()
+        # 改选暂停故障卡：该卡本轮不取任务，轮次成功
+        r = eng.step(paused_card=0)
+        self.assertEqual(r["round"], 1)
+        self.assertTrue(r["cards"][0]["paused"])
+        self.assertEqual(eng.forward_calls, r["forward_calls_round"])
+        # 取消故障后跑完全程
+        eng.set_fault_cards([])
+        eng.run_all()
+        self.assertTrue(eng.done)
+        self.assertLess(eng.max_abs_diff(), 1e-9)
+        self.assertEqual(len(set(eng.executed_ids)), eng.total_tasks)
+
+    def test_fault_on_later_card_counts_error_call_and_rolls_back(self):
+        eng = M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=2, fault_cards=[1])
+        with self.assertRaises(M.MicroBatchFault) as ctx:
+            eng.step()
+        # 卡0 的两个微批已成功发起（2 次）+ 卡1 报错的 1 次 = 3，含报错调用
+        self.assertEqual(ctx.exception.attempted_forward_calls, 3)
+        self.assertEqual(eng.forward_calls, 0)  # 持久计数不含失败轮
+        self.assertEqual(eng.round_no, 0)
+
+    def test_invalid_micro_batch_rejected(self):
+        with self.assertRaises(M.ConfigError):
+            M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=0)
+        with self.assertRaises(M.ConfigError):
+            M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=3)
+        with self.assertRaises(M.ConfigError):
+            M.MoEEngine(SKEWED, [4, 4, 4], 4, micro_batch_size=True)
+        with self.assertRaises(M.ConfigError):
+            M.MoEEngine(SKEWED, [4, 4, 4], 4, fault_cards=[3])
+
+
 class TestPauseResume(unittest.TestCase):
     def test_pause_hot_card_round_then_resume(self):
         x = SKEWED
@@ -261,6 +385,66 @@ class TestHTTPAPI(unittest.TestCase):
         self.assertEqual(st["round_no"], 0)
         self.assertFalse(st["done"])
         self.assertEqual(st["integrity"]["executed"], 0)
+
+    def test_micro_batch_http_comparison_and_fault_retry(self):
+        meta = self.client.get("/api/meta").get_json()
+        self.assertEqual(meta["micro_batch_sizes"], [1, 2])
+        skewed = next(s for s in meta["samples"] if s["id"] == "skewed")["features"]
+        states = {}
+        for mb in (1, 2):
+            r = self.client.post("/api/sessions", json={
+                "features": skewed, "pair_caps": [4, 4, 4], "total_copies": 4,
+                "micro_batch_size": mb,
+            })
+            self.assertEqual(r.status_code, 200, r.data.decode())
+            sid = r.get_json()["state"]["session_id"]
+            st = self.client.post(f"/api/sessions/{sid}/run").get_json()["state"]
+            states[mb] = st
+            self.assertTrue(st["done"])
+            self.assertLess(st["final_diff"], 1e-9)
+        # 同配置仅改微批：前向次数 48 -> 24，轮次不变
+        self.assertEqual(states[1]["forward_calls"], 48)
+        self.assertEqual(states[2]["forward_calls"], 24)
+        self.assertEqual(states[1]["round_no"], states[2]["round_no"])
+        self.assertEqual(states[2]["card_forward_calls"], [10, 6, 8])
+
+        # 非法微批被拒
+        r = self.client.post("/api/sessions", json={"features": skewed, "micro_batch_size": 3})
+        self.assertEqual(r.status_code, 400)
+
+        # 故障注入 -> 409 回滚 -> 暂停卡重试 -> 取消故障跑完
+        r = self.client.post("/api/sessions", json={
+            "features": skewed, "pair_caps": [4, 4, 4], "total_copies": 4,
+            "micro_batch_size": 2, "fault_cards": [0],
+        })
+        sid = r.get_json()["state"]["session_id"]
+        r = self.client.post(f"/api/sessions/{sid}/step", json={})
+        self.assertEqual(r.status_code, 409)
+        body = r.get_json()
+        self.assertEqual(body["fault"]["card"], 0)
+        self.assertGreaterEqual(body["fault"]["attempted_forward_calls"], 1)
+        st = body["state"]
+        self.assertEqual(st["round_no"], 0)
+        self.assertEqual(st["forward_calls"], 0)
+        self.assertEqual(st["integrity"]["executed"], 0)
+        self.assertIsNotNone(st["last_fault"])
+
+        r = self.client.post(f"/api/sessions/{sid}/step", json={"pause_card": 0})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["state"]["round_no"], 1)
+
+        r = self.client.post(f"/api/sessions/{sid}/faults", json={"fault_cards": []})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["state"]["fault_cards"], [])
+        st = self.client.post(f"/api/sessions/{sid}/run").get_json()["state"]
+        self.assertTrue(st["done"])
+        self.assertLess(st["final_diff"], 1e-9)
+
+        # reset 保留微批配置、清零进度与计数
+        st = self.client.post(f"/api/sessions/{sid}/reset").get_json()["state"]
+        self.assertEqual(st["micro_batch_size"], 2)
+        self.assertEqual(st["round_no"], 0)
+        self.assertEqual(st["forward_calls"], 0)
 
     def test_create_from_sample_id_and_error_paths(self):
         r = self.client.post("/api/sessions", json={"sample_id": "mini"})

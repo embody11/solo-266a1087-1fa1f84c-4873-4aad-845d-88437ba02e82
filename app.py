@@ -28,10 +28,13 @@ from moe_engine import (
     COPY_BUDGETS,
     MAX_BATCH,
     MAX_CAP,
+    MICRO_BATCH_SIZES,
+    DEFAULT_MICRO_BATCH,
     N_CARDS,
     N_EXPERTS,
     D_MODEL,
     ConfigError,
+    MicroBatchFault,
     MoEEngine,
     build_samples,
     evaluate_copy_budgets,
@@ -47,6 +50,7 @@ app.json.ensure_ascii = False  # 中文 JSON 直接输出
 
 DEFAULT_CAPS = [4, 4, 4]
 DEFAULT_COPIES = 4
+DEFAULT_MB = DEFAULT_MICRO_BATCH
 
 # sid -> {"engine": MoEEngine, "whatif": list[dict]}
 SESSIONS: dict[str, dict[str, Any]] = {}
@@ -81,6 +85,32 @@ def _client_copies(body: dict[str, Any]) -> int:
     if float(total) != int(total) or int(total) not in COPY_BUDGETS:
         raise ConfigError("专家权重总份数只能是 4、5 或 6")
     return int(total)
+
+
+def _client_micro_batch(body: dict[str, Any]) -> int:
+    size = body.get("micro_batch_size", DEFAULT_MICRO_BATCH)
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        raise ConfigError("微批大小必须是整数")
+    if float(size) != int(size) or int(size) not in MICRO_BATCH_SIZES:
+        raise ConfigError(f"微批大小只能是 {MICRO_BATCH_SIZES[0]} 或 {MICRO_BATCH_SIZES[-1]}")
+    return int(size)
+
+
+def _client_fault_cards(body: dict[str, Any]) -> list[int]:
+    raw = body.get("fault_cards", [])
+    if raw is None:
+        return []
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ConfigError("故障卡列表必须是卡号数组，例如 [0]")
+    out: list[int] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < N_CARDS:
+            raise ConfigError("故障卡编号必须是 0、1 或 2")
+        if v not in out:
+            out.append(v)
+    return out
 
 
 def _payload(rec: dict[str, Any], sid: str) -> dict[str, Any]:
@@ -127,6 +157,8 @@ def meta():
         "n_experts": N_EXPERTS,
         "n_cards": N_CARDS,
         "copy_budgets": list(COPY_BUDGETS),
+        "micro_batch_sizes": list(MICRO_BATCH_SIZES),
+        "default_micro_batch_size": DEFAULT_MB,
         "max_batch": MAX_BATCH,
         "max_cap": MAX_CAP,
         "default_pair_caps": DEFAULT_CAPS,
@@ -153,9 +185,14 @@ def create_session():
 
     caps = _client_caps(body)
     total_copies = _client_copies(body)
+    micro_batch_size = _client_micro_batch(body)
+    fault_cards = _client_fault_cards(body)
 
     # 引擎构造即完成校验、门控路由、副本规划与任务分片（不执行专家网络）。
-    eng = MoEEngine(features, caps, total_copies)
+    eng = MoEEngine(
+        features, caps, total_copies,
+        micro_batch_size=micro_batch_size, fault_cards=fault_cards,
+    )
     whatif = evaluate_copy_budgets(eng.x, caps)
 
     sid = uuid.uuid4().hex[:12]
@@ -186,7 +223,12 @@ def step_session(sid: str):
         eng: MoEEngine = rec["engine"]
         if eng.done:
             return jsonify({"error": "整批已完成，请重置或新建试跑"}), 409
-        eng.step(paused_card=pause_card)
+        try:
+            eng.step(paused_card=pause_card)
+        except MicroBatchFault as exc:
+            # 整轮已在引擎内回滚：返回 409 + 停在上一完整轮的状态 + 失败证据（含报错调用计数）。
+            payload = _payload(rec, sid)
+            return jsonify({"error": str(exc), "fault": exc.to_dict(), "state": payload}), 409
         return jsonify({"state": _payload(rec, sid)})
 
 
@@ -194,7 +236,23 @@ def step_session(sid: str):
 def run_session(sid: str):
     with SESSION_LOCK:
         rec = _get_record(sid)
-        rec["engine"].run_all()
+        eng: MoEEngine = rec["engine"]
+        try:
+            eng.run_all()
+        except MicroBatchFault as exc:
+            payload = _payload(rec, sid)
+            return jsonify({"error": str(exc), "fault": exc.to_dict(), "state": payload}), 409
+        return jsonify({"state": _payload(rec, sid)})
+
+
+@app.post("/api/sessions/<sid>/faults")
+def set_faults(sid: str):
+    """更新会话的故障注入卡集合（页面故障开关），不改变调度进度。"""
+    body = request.get_json(silent=True) or {}
+    fault_cards = _client_fault_cards(body)
+    with SESSION_LOCK:
+        rec = _get_record(sid)
+        rec["engine"].set_fault_cards(fault_cards)
         return jsonify({"state": _payload(rec, sid)})
 
 
@@ -203,7 +261,11 @@ def reset_session(sid: str):
     with SESSION_LOCK:
         rec = _get_record(sid)
         old = rec["engine"]
-        eng = MoEEngine(old.x, old.caps, old.total_copies)
+        eng = MoEEngine(
+            old.x, old.caps, old.total_copies,
+            micro_batch_size=old.micro_batch_size,
+            fault_cards=old.fault_cards,
+        )
         rec["engine"] = eng
         rec["whatif"] = evaluate_copy_budgets(eng.x, eng.caps)
         return jsonify({"state": _payload(rec, sid)})
@@ -223,6 +285,8 @@ def verify_session(sid: str):
             "total_tokens": eng.b,
             "executed_tasks": len(eng.executed_ids),
             "total_tasks": eng.total_tasks,
+            "forward_calls": eng.forward_calls,
+            "micro_batch_size": eng.micro_batch_size,
         })
 
 
